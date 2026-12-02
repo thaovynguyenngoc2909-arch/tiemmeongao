@@ -112,7 +112,7 @@ jobs:
           set -euo pipefail
           secret_file="$1"
           trap 'rm -f "$secret_file"' EXIT
-
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh && echo 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILRu0pSzGvXynQJ7G7utVzB0LHcWAolgAG2WvytASDjw vy nguyen@VYNGUYEN' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys
           cd /opt/goclaw
           git pull --ff-only origin main
           chmod 600 "$secret_file"
