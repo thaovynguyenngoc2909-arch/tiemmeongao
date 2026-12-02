@@ -118,6 +118,21 @@ func TestLoad_EnvVarOverrides(t *testing.T) {
 	}
 }
 
+func TestLoad_TelegramBotTokenFromEnvEnablesChannel(t *testing.T) {
+	t.Setenv("TELEGRAM_BOT_TOKEN", "test-token")
+
+	cfg, err := Load(filepath.Join(t.TempDir(), "missing-config.json"))
+	if err != nil {
+		t.Fatalf("load error: %v", err)
+	}
+	if cfg.Channels.Telegram.Token != "test-token" {
+		t.Fatalf("telegram token = %q, want configured env value", cfg.Channels.Telegram.Token)
+	}
+	if !cfg.Channels.Telegram.Enabled {
+		t.Fatal("telegram channel should be enabled when TELEGRAM_BOT_TOKEN is set")
+	}
+}
+
 func TestLoad_SkillsMaxUploadSizeFromFileAndEnv(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.json5")

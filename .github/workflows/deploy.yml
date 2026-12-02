@@ -1,0 +1,164 @@
+name: Deploy GoClaw
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: goclaw-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+      DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
+      DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+      DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+      DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+
+    steps:
+      - name: Validate deployment secrets
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in DEPLOY_HOST DEPLOY_PORT DEPLOY_USER DEPLOY_SSH_KEY DEPLOY_KNOWN_HOSTS GEMINI_API_KEY TELEGRAM_BOT_TOKEN; do
+            if [[ -z "${!name}" ]]; then
+              echo "::error::Missing required repository secret: ${name}"
+              exit 1
+            fi
+          done
+
+      - name: Remove existing Telegram webhook
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import urllib.request
+
+          token = os.environ["TELEGRAM_BOT_TOKEN"]
+          request = urllib.request.Request(
+              f"https://api.telegram.org/bot{token}/deleteWebhook",
+              data=b"drop_pending_updates=false",
+              method="POST",
+          )
+          with urllib.request.urlopen(request, timeout=20) as response:
+              result = json.load(response)
+          if not result.get("ok"):
+              raise SystemExit("Telegram rejected deleteWebhook")
+          PY
+
+      - name: Prepare SSH and secret env file
+        shell: bash
+        run: |
+          set -euo pipefail
+          install -m 700 -d "$HOME/.ssh"
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$HOME/.ssh/deploy_key"
+          chmod 600 "$HOME/.ssh/deploy_key"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
+          chmod 600 "$HOME/.ssh/known_hosts"
+          ssh-keygen -y -f "$HOME/.ssh/deploy_key" >/dev/null
+
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          values = {
+              "GOCLAW_GEMINI_API_KEY": os.environ["GEMINI_API_KEY"],
+              "TELEGRAM_BOT_TOKEN": os.environ["TELEGRAM_BOT_TOKEN"],
+          }
+          if any("\n" in value or "\r" in value for value in values.values()):
+              raise SystemExit("Secret values must not contain newlines")
+
+          path = Path(os.environ["RUNNER_TEMP"]) / "goclaw-secrets.env"
+          path.write_text("".join(f"{key}={value}\n" for key, value in values.items()), encoding="utf-8")
+          path.chmod(0o600)
+          PY
+
+      - name: Upload provider and Telegram secrets
+        shell: bash
+        run: |
+          set -euo pipefail
+          scp -p -P "$DEPLOY_PORT" \
+            -i "$HOME/.ssh/deploy_key" \
+            -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
+            "$RUNNER_TEMP/goclaw-secrets.env" \
+            "$DEPLOY_USER@$DEPLOY_HOST:/tmp/goclaw-secrets-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+      - name: Deploy
+        shell: bash
+        run: |
+          set -euo pipefail
+          ssh -p "$DEPLOY_PORT" \
+            -i "$HOME/.ssh/deploy_key" \
+            -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
+            "$DEPLOY_USER@$DEPLOY_HOST" \
+            "bash -s -- /tmp/goclaw-secrets-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" <<'REMOTE'
+          set -euo pipefail
+          secret_file="$1"
+          trap 'rm -f "$secret_file"' EXIT
+
+          cd /opt/goclaw
+          git pull --ff-only origin main
+          chmod 600 "$secret_file"
+
+          ./prepare-env.sh >/dev/null
+          chmod 600 .env
+          if ! grep -Eq '^POSTGRES_PASSWORD=.+$' .env; then
+            sed -i '/^POSTGRES_PASSWORD=/d' .env
+            printf 'POSTGRES_PASSWORD=%s\n' "$(openssl rand -hex 32)" >> .env
+          fi
+          for name in GOCLAW_PORT POSTGRES_PORT; do
+            sed -i "/^${name}=/d" .env
+          done
+          printf 'GOCLAW_PORT=127.0.0.1:18790\nPOSTGRES_PORT=127.0.0.1:5432\n' >> .env
+
+          python3 - "$secret_file" <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+
+          env_path = Path("/opt/goclaw/.env")
+          updates = {}
+          for line in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines():
+              key, value = line.split("=", 1)
+              updates[key] = value
+
+          existing = env_path.read_text(encoding="utf-8").splitlines()
+          managed = set(updates)
+          lines = [line for line in existing if line.split("=", 1)[0] not in managed]
+          lines.extend(f"{key}={value}" for key, value in updates.items())
+
+          temporary = env_path.with_name(".env.tmp")
+          temporary.write_text("\n".join(lines) + "\n", encoding="utf-8")
+          temporary.chmod(0o600)
+          os.replace(temporary, env_path)
+          PY
+
+          sudo install -o root -g root -m 0644 Caddyfile /etc/caddy/Caddyfile
+          sudo caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+          make up-build
+          sudo systemctl reload caddy
+          curl --fail --silent --show-error http://127.0.0.1:18790/health >/dev/null
+          REMOTE
+
+      - name: Remove temporary credentials
+        if: always()
+        shell: bash
+        run: |
+          rm -f "$HOME/.ssh/deploy_key" "$RUNNER_TEMP/goclaw-secrets.env"

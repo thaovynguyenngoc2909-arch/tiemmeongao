@@ -184,6 +184,9 @@ make logs              # Tail logs (goclaw service)
 make reset             # Wipe volumes and rebuild from scratch
 ```
 
+For an Ubuntu VPS deployment with Caddy and GitHub Actions, see
+[docs/vps-deployment.md](docs/vps-deployment.md).
+
 **Operator CLI:**
 
 The main `goclaw` binary can also inspect local or remote gateways:
